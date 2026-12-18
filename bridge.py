@@ -1,11 +1,15 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
+﻿from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import threading
 import time
+from ai_lookup import lookup_and_cache_player, player_exists_in_csv
 
 BASE_DIR = Path(__file__).parent
 CURRENT_PLAYER_FILE = BASE_DIR / "current_player.json"
 SALES_QUEUE_FILE = BASE_DIR / "sales_queue.json"
+_in_flight = set()
+_flight_lock = threading.Lock()
 
 
 def append_sale(entry: dict):
@@ -17,10 +21,28 @@ def append_sale(entry: dict):
             events = []
     entry["ts"] = time.time()
     events.append(entry)
-    # Atomic write
     tmp = SALES_QUEUE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(events, indent=2), encoding="utf-8")
     tmp.replace(SALES_QUEUE_FILE)
+
+
+def trigger_ai_lookup(name: str, card_role: str = "", card_is_os: int = 0, base_price: float = 0.30):
+    key = name.strip().lower()
+    if not key or player_exists_in_csv(name):
+        return
+    with _flight_lock:
+        if key in _in_flight:
+            return
+        _in_flight.add(key)
+
+    def worker():
+        try:
+            lookup_and_cache_player(name, card_role, card_is_os, base_price)
+        finally:
+            with _flight_lock:
+                _in_flight.discard(key)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -36,6 +58,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             name = str(data.get("name", "")).strip()
             if name:
                 CURRENT_PLAYER_FILE.write_text(json.dumps({"name": name}), encoding="utf-8")
+                trigger_ai_lookup(
+                    name=name,
+                    card_role=str(data.get("role", "")).strip(),
+                    card_is_os=int(data.get("is_os", 0) or 0),
+                    base_price=float(data.get("base_price", 0.30) or 0.30),
+                )
             self._ok()
         elif self.path == "/sale":
             name = str(data.get("name", "")).strip()
@@ -69,5 +97,5 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Bridge listening on http://127.0.0.1:8765 (/player, /sale) ...")
+    print("Bridge listening on http://127.0.0.1:8765 (/player, /sale + AI auto-lookup) ...")
     HTTPServer(("127.0.0.1", 8765), BridgeHandler).serve_forever()

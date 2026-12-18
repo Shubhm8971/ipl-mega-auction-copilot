@@ -21,14 +21,13 @@ st.markdown(
             min-height: 2.25rem;
             background: transparent;
         }
-        div[data-testid="stToolbar"],
         div[data-testid="stDecoration"],
         .stDeployButton {
             display: none !important;
         }
         .block-container {
             max-width: 440px;
-            padding-top: 2.35rem;
+            padding-top: 3.1rem;
             padding-bottom: 0.65rem;
             padding-left: 0.75rem;
             padding-right: 0.75rem;
@@ -63,6 +62,20 @@ STATE_PATH = BASE_DIR / "auction_state.json"
 CURRENT_PLAYER_FILE = BASE_DIR / "current_player.json"
 SALES_QUEUE_FILE = BASE_DIR / "sales_queue.json"
 
+DEFAULT_TEAMS = [
+    "Mumbai",
+    "Chennai",
+    "Bengaluru",
+    "Kolkata",
+    "Delhi",
+    "Punjab",
+    "Rajasthan",
+    "Hyderabad",
+    "Gujarat",
+    "Lucknow",
+]
+DEFAULT_MY_TEAM = "Mumbai"
+
 TARGETS = {"BAT": 6, "WK": 3, "AR": 7, "BOWL": 9}
 SUB_TARGETS = {"OPENER": 2, "MIDDLE": 3, "FINISHER": 2, "PACE": 5, "SPIN": 3, "WK": 2}
 XI_BUDGET = 100.00
@@ -74,19 +87,19 @@ def norm_name(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
 
 
-def match_player_name(query: str, options: list[str]) -> str | None:
+def match_player_name(query: str, options: list[str], cutoff: float = 0.88) -> str | None:
     q = norm_name(query)
     if not q or not options:
         return None
     norm_map = {norm_name(o): o for o in options}
     if q in norm_map:
         return norm_map[q]
-    close = difflib.get_close_matches(q, list(norm_map.keys()), n=1, cutoff=0.72)
+    close = difflib.get_close_matches(q, list(norm_map.keys()), n=1, cutoff=cutoff)
     return norm_map[close[0]] if close else None
 
 
 @st.cache_data
-def load_players(path: Path) -> list[tuple]:
+def load_players(path: Path, mtime: float) -> list[tuple]:
     rows = []
     if not path.exists():
         return rows
@@ -126,8 +139,10 @@ def new_rival(default_name: str) -> dict:
     }
 
 
-def default_state() -> dict:
+def default_state(my_team: str = DEFAULT_MY_TEAM) -> dict:
+    other_teams = [t for t in DEFAULT_TEAMS if t != my_team]
     return {
+        "my_team": my_team,
         "purse": 120.00,
         "xi_spent": 0.0,
         "players": 0,
@@ -136,15 +151,36 @@ def default_state() -> dict:
         "subroles": {"OPENER": 0, "MIDDLE": 0, "FINISHER": 0, "PACE": 0, "SPIN": 0, "WK": 0},
         "sold_names": [],
         "rival_ratios": [],
-        "history": [],  # [kind, player_list, price, was_xi, ratio_logged, rival_idx]
-        "num_rivals": 2,
-        "rivals": [new_rival("Rival 1"), new_rival("Rival 2"), new_rival("Rival 3")],
+        "history": [],  # [kind, player_list, price, was_xi, ratio_logged, rival_name]
+        "active_rival_names": list(other_teams),
+        "rivals": [new_rival(t) for t in other_teams],
     }
 
 
+def get_rival_by_name(name: str) -> dict | None:
+    for rv in st.session_state.rivals:
+        if norm_name(rv["name"]) == norm_name(name):
+            return rv
+    return None
+
+
+def get_active_rivals() -> list[dict]:
+    active_set = {norm_name(n) for n in st.session_state.active_rival_names}
+    my_norm = norm_name(st.session_state.my_team)
+    return [
+        rv for rv in st.session_state.rivals
+        if norm_name(rv["name"]) in active_set and norm_name(rv["name"]) != my_norm
+    ]
+
+
 def apply_state_to_session(data: dict):
-    base = default_state()
+    my_team = data.get("my_team", DEFAULT_MY_TEAM)
+    if my_team not in DEFAULT_TEAMS:
+        my_team = DEFAULT_MY_TEAM
+    base = default_state(my_team)
     base.update(data)
+
+    st.session_state.my_team = my_team
     st.session_state.purse = float(base["purse"])
     st.session_state.xi_spent = float(base["xi_spent"])
     st.session_state.players = int(base["players"])
@@ -154,15 +190,30 @@ def apply_state_to_session(data: dict):
     st.session_state.sold_names = set(base["sold_names"])
     st.session_state.rival_ratios = [float(x) for x in base["rival_ratios"]]
     st.session_state.history = [
-        (item[0], tuple(item[1]), float(item[2]), bool(item[3]), bool(item[4]), int(item[5]))
+        (item[0], tuple(item[1]), float(item[2]), bool(item[3]), bool(item[4]), str(item[5]))
         for item in base["history"]
     ]
-    st.session_state.num_rivals = int(base["num_rivals"])
-    st.session_state.rivals = base["rivals"]
+
+    # Ensure all 9 non-user franchises exist in rivals list
+    existing = {norm_name(rv["name"]): rv for rv in base.get("rivals", []) if isinstance(rv, dict) and "name" in rv}
+    rebuilt_rivals = []
+    for t in DEFAULT_TEAMS:
+        if t == my_team:
+            continue
+        rebuilt_rivals.append(existing.get(norm_name(t), new_rival(t)))
+    st.session_state.rivals = rebuilt_rivals
+
+    valid_other = [t for t in DEFAULT_TEAMS if t != my_team]
+    loaded_active = base.get("active_rival_names")
+    if isinstance(loaded_active, list) and loaded_active:
+        st.session_state.active_rival_names = [t for t in loaded_active if t in valid_other]
+    else:
+        st.session_state.active_rival_names = list(valid_other)
 
 
 def save_state():
     payload = {
+        "my_team": st.session_state.my_team,
         "purse": st.session_state.purse,
         "xi_spent": st.session_state.xi_spent,
         "players": st.session_state.players,
@@ -172,10 +223,10 @@ def save_state():
         "sold_names": sorted(st.session_state.sold_names),
         "rival_ratios": st.session_state.rival_ratios,
         "history": [
-            [k, list(p), pr, was_xi, ratio_logged, rv_idx]
-            for (k, p, pr, was_xi, ratio_logged, rv_idx) in st.session_state.history
+            [k, list(p), pr, was_xi, ratio_logged, rv_name]
+            for (k, p, pr, was_xi, ratio_logged, rv_name) in st.session_state.history
         ],
-        "num_rivals": st.session_state.num_rivals,
+        "active_rival_names": st.session_state.active_rival_names,
         "rivals": st.session_state.rivals,
     }
     tmp_path = STATE_PATH.with_suffix(".tmp")
@@ -190,6 +241,21 @@ def load_saved_state() -> dict | None:
         return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def hard_reset_auction():
+    my_team = st.session_state.get("my_team", DEFAULT_MY_TEAM)
+    for path in (STATE_PATH, SALES_QUEUE_FILE, CURRENT_PLAYER_FILE):
+        if path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    st.session_state.pop("last_live_player", None)
+    st.session_state.pop("last_qp_player", None)
+    st.session_state.pop("player_pick", None)
+    apply_state_to_session(default_state(my_team))
+    save_state()
 
 
 def compute_quota_reserve(remaining_pool: list[tuple], open_slots: int, exclude_role: str | None = None) -> float:
@@ -269,8 +335,8 @@ def build_squad_csv(won_buys: list[tuple]) -> str:
 
 
 def build_summary_json(won_buys: list[tuple], score: int, grade: str, notes: list[str], role_spend: dict) -> str:
-    active_rivals = st.session_state.rivals[:st.session_state.num_rivals]
     payload = {
+        "my_team": st.session_state.my_team,
         "purse_left": st.session_state.purse,
         "total_spent": round(120.00 - st.session_state.purse, 2),
         "xi_spent": st.session_state.xi_spent,
@@ -278,7 +344,7 @@ def build_summary_json(won_buys: list[tuple], score: int, grade: str, notes: lis
         "os_count": st.session_state.os,
         "scorecard": {"grade": grade, "score": score, "notes": notes},
         "role_spend": role_spend,
-        "rivals": active_rivals,
+        "rivals": get_active_rivals(),
         "won_squad": [
             {"name": p[0], "role": p[2], "subrole": p[3], "os": bool(p[4]), "slot": "XI" if was_xi else "BENCH", "price": pr}
             for _, p, pr, was_xi, _, _ in won_buys
@@ -345,21 +411,22 @@ def compute_squad_scorecard(won_buys: list[tuple]) -> tuple[int, str, list[str],
     return score, grade, notes, role_spend
 
 
-INITIAL_PLAYERS = load_players(CSV_PATH)
+csv_mtime = CSV_PATH.stat().st_mtime if CSV_PATH.exists() else 0.0
+INITIAL_PLAYERS = load_players(CSV_PATH, csv_mtime)
 if not INITIAL_PLAYERS:
     st.error("`players.csv` not found in this folder. Create `players.csv` next to `app.py` and refresh.")
     st.stop()
 
 if "auction_loaded" not in st.session_state:
     saved = load_saved_state()
-    apply_state_to_session(saved if saved else default_state())
+    apply_state_to_session(saved if saved else default_state(DEFAULT_MY_TEAM))
     st.session_state.auction_loaded = True
     if not STATE_PATH.exists():
         save_state()
 
-# Sidebar: Save controls, team name for auto-log, rival settings & live table
+# Sidebar: Save controls, My Team switcher & Active Rivals toggle
 with st.sidebar:
-    st.header("Save & Rivals")
+    st.header("Save & Teams")
     save_status = "Saved" if STATE_PATH.exists() else "New"
     st.caption(f"Disk state: **{save_status}** (`auction_state.json`)")
 
@@ -372,40 +439,43 @@ with st.sidebar:
         else:
             st.warning("No save file found.")
     if s_col2.button("Hard Reset", use_container_width=True):
-        if STATE_PATH.exists():
-            STATE_PATH.unlink()
-        if SALES_QUEUE_FILE.exists():
-            SALES_QUEUE_FILE.unlink()
-        apply_state_to_session(default_state())
-        save_state()
+        hard_reset_auction()
         st.rerun()
 
     st.divider()
-    st.text_input(
-        "My Team Name (for auto-log)",
-        value=st.session_state.get("my_team", "MI"),
-        key="my_team",
+    selected_my_team = st.selectbox(
+        "My Team (default: Mumbai)",
+        options=DEFAULT_TEAMS,
+        index=DEFAULT_TEAMS.index(st.session_state.my_team) if st.session_state.my_team in DEFAULT_TEAMS else 0,
     )
+    if selected_my_team != st.session_state.my_team:
+        old_my = st.session_state.my_team
+        st.session_state.my_team = selected_my_team
+        # Swap franchise pools so old_my becomes a rival and selected_my_team leaves rivals
+        other_teams = [t for t in DEFAULT_TEAMS if t != selected_my_team]
+        existing = {norm_name(rv["name"]): rv for rv in st.session_state.rivals}
+        if norm_name(old_my) not in existing:
+            existing[norm_name(old_my)] = new_rival(old_my)
+        st.session_state.rivals = [existing.get(norm_name(t), new_rival(t)) for t in other_teams]
+        st.session_state.active_rival_names = [t for t in st.session_state.active_rival_names if t in other_teams]
+        if not st.session_state.active_rival_names:
+            st.session_state.active_rival_names = list(other_teams)
+        save_state()
+        st.rerun()
 
-    new_num_rivals = st.selectbox(
-        "Active Rivals", options=[1, 2, 3], index=st.session_state.num_rivals - 1
+    possible_rivals = [t for t in DEFAULT_TEAMS if t != st.session_state.my_team]
+    selected_active = st.multiselect(
+        "Active Rivals in Room",
+        options=possible_rivals,
+        default=[t for t in st.session_state.active_rival_names if t in possible_rivals],
     )
-    if new_num_rivals != st.session_state.num_rivals:
-        st.session_state.num_rivals = new_num_rivals
+    if selected_active != st.session_state.active_rival_names:
+        st.session_state.active_rival_names = selected_active
         save_state()
 
-    active_rivals = st.session_state.rivals[:st.session_state.num_rivals]
-    names_changed = False
-    for i, rv in enumerate(active_rivals):
-        updated = st.text_input(f"Rival {i+1} Name", value=rv["name"], key=f"rv_name_{i}")
-        if updated != rv["name"]:
-            rv["name"] = updated
-            names_changed = True
-    if names_changed:
-        save_state()
-
+    active_rivals = get_active_rivals()
     st.divider()
-    st.subheader("Rival Purses")
+    st.subheader(f"Rival Purses ({len(active_rivals)})")
     for rv in active_rivals:
         open_r = max(0, 25 - rv["players"])
         r_hard_cap = max(0.0, round(rv["purse"] - max(0, open_r - 1) * 0.30, 2))
@@ -438,7 +508,7 @@ def get_inflation_state() -> tuple[float, float, str]:
     return avg_ratio, 1.0, f"⚖️ Fair ({avg_ratio:.2f}x)"
 
 
-st.markdown("### ⚡ Mega Auction AI")
+st.markdown(f"### ⚡ Mega Auction AI · {st.session_state.my_team}")
 
 remaining_pool = [p for p in INITIAL_PLAYERS if p[0] not in st.session_state.sold_names]
 open_slots = max(0, 25 - st.session_state.players)
@@ -475,7 +545,6 @@ st.caption(
     f"SPIN {sr['SPIN']}/{SUB_TARGETS['SPIN']}"
 )
 
-# Live auto-sync & zero-click auto-log bridge
 names = [p[0] for p in remaining_pool]
 
 
@@ -483,7 +552,12 @@ names = [p[0] for p in remaining_pool]
 def sync_live_player():
     changed = False
 
-    # 1. Drain auto-logged SOLD / UNSOLD events from sales_queue.json
+    # Refresh pool if ai_lookup.py appended a new row to players.csv
+    latest_mtime = CSV_PATH.stat().st_mtime if CSV_PATH.exists() else 0.0
+    if latest_mtime != csv_mtime:
+        st.rerun(scope="app")
+
+    # 1. Drain auto-logged SOLD / UNSOLD events from sales_queue.json (strict matching)
     if SALES_QUEUE_FILE.exists():
         try:
             events = json.loads(SALES_QUEUE_FILE.read_text(encoding="utf-8"))
@@ -492,23 +566,24 @@ def sync_live_player():
 
         if events:
             SALES_QUEUE_FILE.write_text("[]", encoding="utf-8")
-            my_team_norm = norm_name(st.session_state.get("my_team", "MI"))
+            my_team_norm = norm_name(st.session_state.my_team)
             for ev in events:
                 ev_name = str(ev.get("name", "")).strip()
                 current_names = [p[0] for p in INITIAL_PLAYERS if p[0] not in st.session_state.sold_names]
-                matched_sale = match_player_name(ev_name, current_names)
+                matched_sale = match_player_name(ev_name, current_names, cutoff=0.95)
                 if not matched_sale:
                     continue
                 p = next(x for x in INITIAL_PLAYERS if x[0] == matched_sale)
                 price = float(ev.get("price", 0.0))
                 winner = str(ev.get("winner", "")).strip()
+                winner_norm = norm_name(winner)
                 status = str(ev.get("status", "SOLD")).upper()
 
                 if status == "UNSOLD":
                     st.session_state.sold_names.add(p[0])
-                    st.session_state.history.append(("UNSOLD", p, 0.0, False, False, -1))
+                    st.session_state.history.append(("UNSOLD", p, 0.0, False, False, ""))
                     changed = True
-                elif winner and (my_team_norm in norm_name(winner) or norm_name(winner) in my_team_norm):
+                elif winner_norm and (my_team_norm in winner_norm or winner_norm in my_team_norm):
                     was_xi = st.session_state.players < 11
                     st.session_state.purse = round(st.session_state.purse - price, 2)
                     if was_xi:
@@ -519,28 +594,31 @@ def sync_live_player():
                     st.session_state.roles[p[2]] += 1
                     st.session_state.subroles[p[3]] += 1
                     st.session_state.sold_names.add(p[0])
-                    st.session_state.history.append(("WON", p, price, was_xi, False, -1))
+                    st.session_state.history.append(("WON", p, price, was_xi, False, st.session_state.my_team))
                     changed = True
                 else:
-                    rv_idx = 0
-                    for i in range(st.session_state.num_rivals):
-                        rn = norm_name(st.session_state.rivals[i]["name"])
-                        if rn and (rn in norm_name(winner) or norm_name(winner) in rn):
-                            rv_idx = i
+                    matched_rv = None
+                    for rv in st.session_state.rivals:
+                        rn = norm_name(rv["name"])
+                        if rn and winner_norm and (rn in winner_norm or winner_norm in rn):
+                            matched_rv = rv
                             break
-                    rv = st.session_state.rivals[rv_idx]
-                    rv["purse"] = round(rv["purse"] - price, 2)
-                    rv["players"] += 1
+                    if matched_rv is None:
+                        active_list = get_active_rivals()
+                        matched_rv = active_list[0] if active_list else st.session_state.rivals[0]
+
+                    matched_rv["purse"] = round(matched_rv["purse"] - price, 2)
+                    matched_rv["players"] += 1
                     if p[4]:
-                        rv["os"] += 1
-                    rv["roles"][p[2]] += 1
-                    rv["subroles"][p[3]] += 1
+                        matched_rv["os"] += 1
+                    matched_rv["roles"][p[2]] += 1
+                    matched_rv["subroles"][p[3]] += 1
                     ratio_logged = False
                     if price > 0 and p[6] > 0:
                         st.session_state.rival_ratios.append(price / p[6])
                         ratio_logged = True
                     st.session_state.sold_names.add(p[0])
-                    st.session_state.history.append(("RIVAL", p, price, False, ratio_logged, rv_idx))
+                    st.session_state.history.append(("RIVAL", p, price, False, ratio_logged, matched_rv["name"]))
                     changed = True
             if changed:
                 save_state()
@@ -554,7 +632,7 @@ def sync_live_player():
             live_name = ""
         if live_name:
             current_names = [p[0] for p in INITIAL_PLAYERS if p[0] not in st.session_state.sold_names]
-            matched = match_player_name(live_name, current_names)
+            matched = match_player_name(live_name, current_names, cutoff=0.88)
             if matched and st.session_state.get("last_live_player") != matched:
                 st.session_state["player_pick"] = matched
                 st.session_state["last_live_player"] = matched
@@ -566,9 +644,19 @@ def sync_live_player():
 
 sync_live_player()
 
-# Optional fallback if ?player= was ever passed directly
+# Bridge status readout so missing CSV players are obvious
+live_raw = ""
+if CURRENT_PLAYER_FILE.exists():
+    try:
+        live_raw = str(json.loads(CURRENT_PLAYER_FILE.read_text(encoding="utf-8")).get("name", "")).strip()
+    except (json.JSONDecodeError, OSError):
+        live_raw = ""
+if live_raw:
+    in_pool = match_player_name(live_raw, names, cutoff=0.88) is not None
+    st.caption(f"Bridge card: **{live_raw}**" + ("" if in_pool else " *(AI lookup pending / not in CSV)*"))
+
 qp_player = st.query_params.get("player", "")
-matched_qp = match_player_name(qp_player, names)
+matched_qp = match_player_name(qp_player, names, cutoff=0.88)
 if matched_qp and st.session_state.get("last_qp_player") != matched_qp:
     st.session_state["player_pick"] = matched_qp
     st.session_state["last_qp_player"] = matched_qp
@@ -645,7 +733,7 @@ if pick:
             )
             st.caption(f"🎯 {vorp_tag} · **{margin_txt}**")
 
-    active_rivals = st.session_state.rivals[:st.session_state.num_rivals]
+    active_rivals = get_active_rivals()
     trap_signals = []
     outgunned = []
     for rv in active_rivals:
@@ -670,14 +758,10 @@ if pick:
     if outgunned:
         st.info(f"🛡️ Outgunned: {', '.join(outgunned)}")
 
-    rival_options = [(i, rv["name"]) for i, rv in enumerate(active_rivals)]
+    rival_names = [rv["name"] for rv in active_rivals] or [rv["name"] for rv in st.session_state.rivals]
     p_col, rv_col = st.columns([1.15, 1.0])
     price = p_col.number_input("Price (Cr)", min_value=0.0, value=float(max_bid), step=0.25)
-    rival_idx = rv_col.selectbox(
-        "Rival",
-        options=[x[0] for x in rival_options],
-        format_func=lambda idx: st.session_state.rivals[idx]["name"],
-    )
+    selected_rv_name = rv_col.selectbox("Rival", options=rival_names)
 
     b1, b2, b3 = st.columns(3)
     if b1.button("I WON", use_container_width=True, type="primary"):
@@ -692,13 +776,13 @@ if pick:
             st.session_state.roles[role] += 1
             st.session_state.subroles[subrole] += 1
             st.session_state.sold_names.add(name)
-            st.session_state.history.append(("WON", player, price, was_xi, False, -1))
+            st.session_state.history.append(("WON", player, price, was_xi, False, st.session_state.my_team))
             save_state()
             st.rerun()
 
     if b2.button("RIVAL", use_container_width=True):
-        rv = st.session_state.rivals[rival_idx]
-        if price <= rv["purse"] and rv["players"] < 25 and (not is_os or rv["os"] < 8):
+        rv = get_rival_by_name(selected_rv_name)
+        if rv and price <= rv["purse"] and rv["players"] < 25 and (not is_os or rv["os"] < 8):
             rv["purse"] = round(rv["purse"] - price, 2)
             rv["players"] += 1
             if is_os:
@@ -710,21 +794,21 @@ if pick:
                 st.session_state.rival_ratios.append(price / base_fair)
                 ratio_logged = True
             st.session_state.sold_names.add(name)
-            st.session_state.history.append(("RIVAL", player, price, False, ratio_logged, rival_idx))
+            st.session_state.history.append(("RIVAL", player, price, False, ratio_logged, rv["name"]))
             save_state()
             st.rerun()
         else:
-            st.error(f"{rv['name']} cannot afford / quota full.")
+            st.error(f"{selected_rv_name} cannot afford / quota full.")
 
     if b3.button("UNSOLD", use_container_width=True):
         st.session_state.sold_names.add(name)
-        st.session_state.history.append(("UNSOLD", player, 0.0, False, False, -1))
+        st.session_state.history.append(("UNSOLD", player, 0.0, False, False, ""))
         save_state()
         st.rerun()
 
 st.divider()
 
-# Live Squad Scorecard + Post-Auction Export (compact expander)
+# Live Squad Scorecard + Post-Auction Export + Quick Reset (compact expander)
 won_buys = [h for h in st.session_state.history if h[0] == "WON"]
 score, grade, notes, role_spend = compute_squad_scorecard(won_buys)
 score_label = f"📋 Squad Scorecard · Grade {grade} ({score}/100)" if st.session_state.players > 0 else "📋 Squad Scorecard · Drafting"
@@ -753,20 +837,31 @@ with st.expander(score_label, expanded=False):
 
     if won_buys:
         exp_c1, exp_c2 = st.columns(2)
+        team_slug = st.session_state.my_team.lower()
         exp_c1.download_button(
             "Export CSV",
             data=build_squad_csv(won_buys),
-            file_name="mi_auction_squad.csv",
+            file_name=f"{team_slug}_auction_squad.csv",
             mime="text/csv",
             use_container_width=True,
         )
         exp_c2.download_button(
             "Export JSON",
             data=build_summary_json(won_buys, score, grade, notes, role_spend),
-            file_name="mi_auction_summary.json",
+            file_name=f"{team_slug}_auction_summary.json",
             mime="application/json",
             use_container_width=True,
         )
+
+    ctl1, ctl2 = st.columns(2)
+    if ctl1.button("Resume Last", use_container_width=True, key="exp_resume"):
+        saved = load_saved_state()
+        if saved:
+            apply_state_to_session(saved)
+            st.rerun()
+    if ctl2.button("Hard Reset", use_container_width=True, key="exp_reset"):
+        hard_reset_auction()
+        st.rerun()
 
 with st.expander("➕ Quick-Add Player to CSV"):
     qa1, qa2, qa3 = st.columns([2, 1, 1])
@@ -787,19 +882,18 @@ with st.expander("➕ Quick-Add Player to CSV"):
 
 if st.session_state.history:
     st.divider()
-    for kind, p, pr, was_xi, _, rv_idx in reversed(st.session_state.history[-6:]):
+    for kind, p, pr, was_xi, _, rv_name in reversed(st.session_state.history[-6:]):
         if kind == "WON":
             slot_tag = "XI" if was_xi else "BENCH"
-            tag, price_txt = "🟢 WON", f" [{slot_tag}] ₹{pr:.2f}"
+            tag, price_txt = f"🟢 {st.session_state.my_team}", f" [{slot_tag}] ₹{pr:.2f}"
         elif kind == "RIVAL":
-            rv_name = st.session_state.rivals[rv_idx]["name"]
             tag, price_txt = f"🔴 {rv_name}", f" ₹{pr:.2f}"
         else:
             tag, price_txt = "⚪ UNSOLD", ""
         st.caption(f"{tag} **{p[0]}** ({p[2]}){price_txt}")
 
     if st.button("Undo Last", use_container_width=True):
-        kind, p, pr, was_xi, ratio_logged, rv_idx = st.session_state.history.pop()
+        kind, p, pr, was_xi, ratio_logged, rv_name = st.session_state.history.pop()
         st.session_state.sold_names.discard(p[0])
         if kind == "WON":
             st.session_state.purse = round(st.session_state.purse + pr, 2)
@@ -811,13 +905,14 @@ if st.session_state.history:
             st.session_state.roles[p[2]] -= 1
             st.session_state.subroles[p[3]] -= 1
         elif kind == "RIVAL":
-            rv = st.session_state.rivals[rv_idx]
-            rv["purse"] = round(rv["purse"] + pr, 2)
-            rv["players"] -= 1
-            if p[4]:
-                rv["os"] -= 1
-            rv["roles"][p[2]] -= 1
-            rv["subroles"][p[3]] -= 1
+            rv = get_rival_by_name(rv_name)
+            if rv:
+                rv["purse"] = round(rv["purse"] + pr, 2)
+                rv["players"] -= 1
+                if p[4]:
+                    rv["os"] -= 1
+                rv["roles"][p[2]] -= 1
+                rv["subroles"][p[3]] -= 1
             if ratio_logged and st.session_state.rival_ratios:
                 st.session_state.rival_ratios.pop()
         save_state()
