@@ -3,3 +3,5 @@ current_player.json
 *.tmp
 __pycache__/
 .streamlit/secrets.toml
+sales_queue.json
+
